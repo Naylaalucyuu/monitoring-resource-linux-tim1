@@ -6,8 +6,7 @@ Project Akhir Sistem Operasi - Sistem Sumber Daya Pemantauan Linux (Tim 1)
 **Anggota:**
 - Muhammad Rizqi Wijaya (Ketua)
 - Jescica Miati Saputri
-- Muhammad Naufal
-- Ramadhani
+- Muhammad Naufal Ramadhani
 - Muhammad Rayhan Syaputra
 - Zulaika Batubara
 - Nayla Putri Zelfa
