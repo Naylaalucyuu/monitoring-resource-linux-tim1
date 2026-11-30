@@ -23,6 +23,17 @@ Pembangkit beban untuk pengujian (jalankan di terminal LAIN):
   python3 monitor.py --stress --ignore-term --duration 300   # kebal SIGTERM -> uji SIGKILL
   python3 monitor.py --stress --duration 300                 # proses biasa -> uji SIGTERM
 """
+# ======================================================================
+# PETA BAGIAN TIM 1  (hanya komentar penanda yang ditambahkan; kode TIDAK diubah)
+#   [JESICA]  : Desain kebutuhan sistem (kebutuhan perangkat, fungsional, input/output)
+#   [NAUFAL]  : Desain monitoring CPU
+#   [RAYHAN]  : Desain monitoring RAM dan disk
+#   [ZULAIKA] : Desain monitoring proses (tabel proses, PID, nama, resource per proses)
+#   [RIZQI]   : Desain arsitektur dan flowchart (integrasi seluruh modul)
+#   [NAYLA]   : Desain pengelolaan proses (alur PID, SIGTERM, SIGKILL, status berhasil/gagal)
+#   [BERSAMA] : Bagian pendukung yang dipakai bersama
+# ======================================================================
+# [JESICA] Kebutuhan perangkat lunak: hanya library standar Python 3 (tanpa instalasi tambahan)
 import argparse
 import csv
 import curses
@@ -39,11 +50,15 @@ import time
 from collections import deque
 from datetime import datetime
 
+# [NAUFAL] Jumlah sampel riwayat penggunaan CPU (juga dipakai riwayat RAM dan disk)
 HIST = 300                       # jumlah sampel riwayat untuk grafik
+# [JESICA] Kebutuhan fungsional: pilihan interval pembaruan yang dapat diubah saat berjalan
 INTERVALS = [0.5, 1, 2, 3, 5, 10]
+# [RIZQI] Flag global alur berhenti rapi (diatur oleh tombol q atau sinyal)
 STOP = False
 LAST_SIGNAL = None
 
+# [NAYLA] Daftar proses inti yang dilindungi (dipakai saat validasi pemilihan PID)
 # Proses inti yang tidak boleh dihentikan dari aplikasi ini
 PROTECTED_NAMES = {
     "systemd", "init", "kthreadd", "systemd-journal", "systemd-logind",
@@ -52,11 +67,13 @@ PROTECTED_NAMES = {
     "udisksd", "rsyslogd", "cron", "containerd", "dockerd", "snapd",
 }
 
+# [ZULAIKA] Nama state proses untuk kolom Status pada tabel proses
 STATE_NAMES = {
     "R": "Running", "S": "Sleeping", "D": "Disk sleep", "Z": "Zombie",
     "T": "Stopped", "t": "Tracing", "I": "Idle", "X": "Dead",
 }
 
+# [JESICA] Kebutuhan output: kolom data (CPU, RAM, disk, proses, aplikasi) yang dicatat ke log
 LOG_FIELDS = [
     "timestamp", "interval_s", "cpu_percent",
     "ram_total_mb", "ram_used_mb", "ram_available_mb", "ram_percent",
@@ -67,9 +84,11 @@ LOG_FIELDS = [
 ]
 
 
+# [NAUFAL] BAGIAN CPU: fungsi read_cpu_stat, calculate_cpu_usage, create_cpu_bar, get_cpu_status
 # ----------------------------------------------------------------------
 # Fungsi CPU (dari kode asli, dikembangkan untuk per-core)
 # ----------------------------------------------------------------------
+# [NAUFAL] Alur pengambilan data CPU dari /proc/stat (total + per core)
 def read_cpu_stat(all_cores=False):
     """Membaca statistik CPU dari /proc/stat.
     Mengembalikan (total, idle) untuk CPU gabungan, atau list [gabungan, core0, core1, ...]."""
@@ -84,6 +103,7 @@ def read_cpu_stat(all_cores=False):
     return result if all_cores else result[0]
 
 
+# [NAUFAL] Persentase penggunaan CPU dari selisih dua sampel
 def calculate_cpu_usage(previous, current):
     """Menghitung persentase penggunaan CPU."""
     total_diff = current[0] - previous[0]
@@ -94,6 +114,7 @@ def calculate_cpu_usage(previous, current):
     return max(0.0, min(100.0, usage))
 
 
+# [NAUFAL] Tampilan bar persentase penggunaan CPU
 def create_cpu_bar(usage, width=40):
     """Membuat bar visual penggunaan."""
     filled = int(width * usage / 100)
@@ -101,6 +122,7 @@ def create_cpu_bar(usage, width=40):
     return f"[{bar}] {usage:.1f}%"
 
 
+# [NAUFAL] Status CPU: Normal / Sedang tinggi / Tinggi
 def get_cpu_status(usage):
     if usage < 50:
         return "Normal"
@@ -112,6 +134,7 @@ def get_cpu_status(usage):
 # ----------------------------------------------------------------------
 # Utilitas format
 # ----------------------------------------------------------------------
+# [RAYHAN] Format kapasitas (B, KB, MB, GB) untuk tampilan RAM dan disk; juga dipakai bagian lain
 def fmt_bytes(n):
     n = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -120,10 +143,12 @@ def fmt_bytes(n):
         n /= 1024
 
 
+# [RAYHAN] Format kecepatan baca/tulis disk (per detik)
 def fmt_rate(bps):
     return fmt_bytes(bps) + "/s"
 
 
+# [ZULAIKA] Membaca state dan nama satu proses dari /proc/[pid]/stat (juga dipakai [NAYLA] untuk validasi kill)
 def proc_info(pid):
     """Mengembalikan (state, nama) proses, atau None bila proses sudah tidak ada."""
     try:
@@ -135,6 +160,7 @@ def proc_info(pid):
         return None
 
 
+# [JESICA] Kebutuhan output: catatan kejadian ke monitor_events.log (dipakai juga oleh [NAYLA] saat kill)
 def log_event(directory, text):
     """Catatan kejadian penting (kill, sinyal) ke monitor_events.log."""
     try:
@@ -148,41 +174,52 @@ def log_event(directory, text):
 # ----------------------------------------------------------------------
 # Pengambilan data
 # ----------------------------------------------------------------------
+# [RIZQI] Sampler = pusat pengambilan data; menyatukan modul CPU, RAM, disk, dan proses
 class Sampler:
     def __init__(self):
+        # [NAUFAL] ncpu (jumlah core) dan clk (CLK_TCK) untuk perhitungan CPU; page dipakai bagian proses ([ZULAIKA])
         self.ncpu = os.cpu_count() or 1
         self.clk = os.sysconf("SC_CLK_TCK")
         self.page = os.sysconf("SC_PAGE_SIZE")
         self.me = os.getpid()
+        # [NAUFAL] Nama/model CPU yang ditampilkan
         self.model = self._cpu_model()
         self.users = {}
+        # [RAYHAN] Daftar perangkat disk fisik untuk statistik aktivitas I/O
         try:
             self.disk_devs = {d for d in os.listdir("/sys/block")
                               if not d.startswith(("loop", "ram", "zram", "sr", "fd"))}
         except OSError:
             self.disk_devs = set()
 
+        # [RIZQI] Sampel sebelumnya, dipakai menghitung selisih antar pembaruan (CPU, proses, disk)
         self.prev_t = None
         self.prev_cpu = None
         self.prev_procs = {}
         self.prev_disk = None
 
+        # [NAUFAL] Nilai CPU total dan per core
         self.cpu = 0.0
         self.cores = [0.0] * self.ncpu
+        # [RAYHAN] Data RAM dan disk (kapasitas, terpakai, tersedia, persen, aktivitas I/O)
         self.mem = dict(total=1, used=0, avail=0, percent=0.0, cached=0,
                         buffers=0, swap_total=0, swap_used=0)
         self.disk = dict(total=1, used=0, free=0, percent=0.0)
         self.disk_busy = self.disk_read = self.disk_write = 0.0
+        # [ZULAIKA] Daftar proses hasil pembacaan /proc
         self.procs = []
+        # [RIZQI] Selang waktu antar sampel dan resource aplikasi sendiri (untuk uji overhead)
         self.dt = 0.0
         self.sample_ms = 0.0
         self.self_cpu = 0.0
         self.self_rss = 0
 
+        # [NAUFAL] Riwayat penggunaan CPU (cpu_hist);  [RAYHAN] riwayat RAM (mem_hist) dan disk (disk_hist)
         self.cpu_hist = deque(maxlen=HIST)
         self.mem_hist = deque(maxlen=HIST)
         self.disk_hist = deque(maxlen=HIST)
 
+    # [NAUFAL] Membaca model CPU dari /proc/cpuinfo
     @staticmethod
     def _cpu_model():
         try:
@@ -194,6 +231,7 @@ class Sampler:
             pass
         return "CPU"
 
+    # [ZULAIKA] Mengubah UID menjadi nama user pemilik proses
     def _user(self, uid):
         if uid not in self.users:
             try:
@@ -202,11 +240,13 @@ class Sampler:
                 self.users[uid] = str(uid)
         return self.users[uid]
 
+    # [RIZQI] Alur satu siklus pengambilan data: CPU -> RAM -> disk -> proses -> riwayat
     def sample(self):
         t0 = time.perf_counter()
         now = time.monotonic()
         dt = (now - self.prev_t) if self.prev_t else 0.0
 
+        # [NAUFAL] Ambil statistik CPU lalu hitung persentase total dan per core
         cpu_now = read_cpu_stat(all_cores=True)
         if self.prev_cpu:
             self.cpu = calculate_cpu_usage(self.prev_cpu[0], cpu_now[0])
@@ -214,18 +254,23 @@ class Sampler:
                           for a, b in zip(self.prev_cpu[1:], cpu_now[1:])]
         self.prev_cpu = cpu_now
 
+        # [RAYHAN] Ambil data RAM
         self._memory()
+        # [RAYHAN] Ambil data disk
         self._disk(dt)
+        # [ZULAIKA] Ambil data semua proses
         self._processes(dt)
 
         self.prev_t = now
         self.dt = dt
+        # [NAUFAL & RAYHAN] Simpan riwayat CPU, RAM, dan disk untuk grafik
         if dt > 0:
             self.cpu_hist.append(self.cpu)
             self.mem_hist.append(self.mem["percent"])
             self.disk_hist.append(self.disk_busy)
         self.sample_ms = (time.perf_counter() - t0) * 1000
 
+    # [RAYHAN] RAM: baca /proc/meminfo -> total, digunakan, tersedia, cache, buffers, swap
     def _memory(self):
         info = {}
         with open("/proc/meminfo") as f:
@@ -241,6 +286,7 @@ class Sampler:
                         cached=info.get("Cached", 0), buffers=info.get("Buffers", 0),
                         swap_total=swap_t, swap_used=swap_t - info.get("SwapFree", 0))
 
+    # [RAYHAN] Disk: kapasitas (shutil.disk_usage) dan aktivitas I/O (/proc/diskstats)
     def _disk(self, dt):
         du = shutil.disk_usage("/")
         denom = du.used + du.free
@@ -263,6 +309,7 @@ class Sampler:
             self.disk_busy = min(100.0, max(0, io_ms - self.prev_disk[2]) / (dt * 1000) * 100)
         self.prev_disk = (rs, ws, io_ms)
 
+    # [ZULAIKA] I/O disk per proses dari /proc/[pid]/io
     @staticmethod
     def _read_io(pid):
         try:
@@ -277,6 +324,7 @@ class Sampler:
         except OSError:
             return 0
 
+    # [ZULAIKA] Daftar proses: PID, nama, state, user, CPU%, memori, I/O dari /proc/[pid]/stat
     def _processes(self, dt):
         procs, new_prev = [], {}
         for entry in os.listdir("/proc"):
@@ -312,6 +360,7 @@ class Sampler:
         if me:
             self.self_cpu, self.self_rss = me["cpu"], me["mem"]
 
+    # [RIZQI] Menyusun satu baris data untuk log; kolomnya ditentukan [JESICA] (LOG_FIELDS)
     def record(self):
         """Satu baris data untuk log."""
         top = max(self.procs, key=lambda p: p["cpu"], default=None)
@@ -345,6 +394,7 @@ class Sampler:
 # ----------------------------------------------------------------------
 # Pencatatan log (CSV / JSON Lines) dengan rotasi ukuran
 # ----------------------------------------------------------------------
+# [RIZQI] Alur pencatatan log CSV/JSON dengan rotasi ukuran (isi output ditentukan [JESICA])
 class Logger:
     def __init__(self, directory, fmt="csv", max_mb=5):
         self.dir, self.fmt = directory, fmt
@@ -402,14 +452,17 @@ class Logger:
 # ----------------------------------------------------------------------
 # Pengiriman sinyal + validasi
 # ----------------------------------------------------------------------
+# [NAYLA] Kirim SIGTERM/SIGKILL ke PID lalu validasi hasilnya (berhasil atau gagal)
 def send_signal(pid, expected_name, sig):
     """Kirim sinyal ke PID lalu validasi hasilnya. Mengembalikan (berhasil, pesan)."""
     signame = signal.Signals(sig).name
+    # [NAYLA] Cek PID masih ada dan namanya sama (menghindari PID yang dipakai ulang)
     cur = proc_info(pid)
     if cur is None:
         return False, f"PID {pid} sudah tidak ada."
     if cur[1] != expected_name:
         return False, f"PID {pid} kini dipakai proses lain ({cur[1]}); dibatalkan."
+    # [NAYLA] Kirim sinyal; tangani proses sudah hilang dan izin ditolak
     t0 = time.monotonic()
     try:
         os.kill(pid, sig)
@@ -419,6 +472,7 @@ def send_signal(pid, expected_name, sig):
         return False, f"GAGAL: {signame} ke PID {pid} ditolak (tidak punya hak akses)."
     except OSError as e:
         return False, f"GAGAL: {e}"
+    # [NAYLA] Tunggu proses berhenti (SIGTERM 3 dtk, SIGKILL 2 dtk) untuk menentukan berhasil/gagal
     timeout = 3.0 if sig == signal.SIGTERM else 2.0
     while time.monotonic() - t0 < timeout:
         cur = proc_info(pid)
@@ -426,6 +480,7 @@ def send_signal(pid, expected_name, sig):
             return True, f"BERHASIL: {expected_name} (PID {pid}) berhenti oleh {signame} " \
                          f"dalam {time.monotonic() - t0:.1f} dtk."
         time.sleep(0.1)
+    # [NAYLA] Pesan gagal beserta saran memakai SIGKILL bila SIGTERM tidak cukup
     hint = " Coba SIGKILL (tombol K)." if sig == signal.SIGTERM else ""
     return False, f"GAGAL: PID {pid} masih berjalan {timeout:.0f} dtk setelah {signame}.{hint}"
 
@@ -433,12 +488,14 @@ def send_signal(pid, expected_name, sig):
 # ----------------------------------------------------------------------
 # Tampilan (curses)
 # ----------------------------------------------------------------------
+# [RIZQI] Pengaturan tampilan curses: encoding, karakter grafik, dan warna
 ENC_UTF = False
 BLOCKS = " .:-=+*#@"
 ARROW_DN, ARROW_UP = "v", "^"
 CP_CPU, CP_MEM, CP_DISK, CP_WARN, CP_ERR, CP_TAB, CP_BAR = 1, 2, 3, 4, 5, 6, 7
 
 
+# [RIZQI] Fungsi dasar menulis teks ke layar (kerangka tampilan)
 def put(win, y, x, text, attr=0):
     h, w = win.getmaxyx()
     if y < 0 or y >= h or x >= w or x < 0:
@@ -449,6 +506,7 @@ def put(win, y, x, text, attr=0):
         pass
 
 
+# [ZULAIKA] Warna peringatan angka CPU/memori/disk pada tabel proses
 def heat(value, lo, hi):
     if value >= hi:
         return curses.color_pair(CP_ERR) | curses.A_BOLD
@@ -457,7 +515,9 @@ def heat(value, lo, hi):
     return 0
 
 
+# [RIZQI] Kerangka aplikasi: tab, loop utama, dan hubungan antarfitur
 class App:
+    # [RIZQI] Tiga tab: Processes ([ZULAIKA]), Performance ([NAUFAL] & [RAYHAN]), Details ([ZULAIKA] & [NAYLA])
     TABS = ["1 Processes", "2 Performance", "3 Details"]
 
     def __init__(self, scr, args):
@@ -498,6 +558,7 @@ class App:
         self.msg = (text, kind, time.monotonic())
 
     # ---------------- loop utama ----------------
+    # [RIZQI] Loop utama: ambil sampel -> catat log -> gambar layar -> baca tombol
     def run(self):
         self.sampler.sample()
         next_t = time.monotonic() + 0.4
@@ -527,6 +588,7 @@ class App:
         self.logger.stop()
 
     # ---------------- input ----------------
+    # [ZULAIKA] Memindahkan pilihan baris pada tabel proses (PID terpilih dipakai [NAYLA] untuk kill)
     def move(self, delta):
         if not self.cur_keys:
             return
@@ -535,6 +597,7 @@ class App:
         self.sel_idx[self.tab] = idx
         self.sel[self.tab] = self.cur_keys[idx]
 
+    # [RIZQI] Pemetaan tombol ke fitur (hubungan antarfitur)
     def handle_key(self, ch):
         global STOP
         if ch in (ord("q"), ord("Q")):
@@ -555,16 +618,19 @@ class App:
             self.move(-10 ** 9)
         elif ch == curses.KEY_END:
             self.move(10 ** 9)
+        # [JESICA] Kebutuhan fungsional: tombol +/- mengubah interval pembaruan
         elif ch in (ord("+"), ord("=")):
             self.change_interval(1)
         elif ch in (ord("-"), ord("_")):
             self.change_interval(-1)
         elif ch in (ord("l"), ord("L")):
             self.toggle_log()
+        # [ZULAIKA] Tombol / untuk mencari proses (nama/PID/user)
         elif ch == ord("/"):
             self.filter = self.prompt("Cari (nama/PID/user): ")
         elif ch == 27:
             self.filter = ""
+        # [ZULAIKA] Tombol r dan c/m/d/n/p/u untuk membalik dan mengurutkan tabel proses
         elif ch == ord("r"):
             self.rev = not self.rev
         elif ch in (ord("c"), ord("m"), ord("d"), ord("n"), ord("p"), ord("u")):
@@ -574,17 +640,20 @@ class App:
             if self.tab != 1:
                 self.sort[self.tab] = key
                 self.rev = False
+        # [NAYLA] Tombol k = SIGTERM, K = SIGKILL pada PID yang dipilih
         elif ch == ord("k"):
             self.kill_selected(signal.SIGTERM)
         elif ch == ord("K"):
             self.kill_selected(signal.SIGKILL)
 
+    # [JESICA] Kebutuhan fungsional: interval pembaruan dapat diubah saat berjalan
     def change_interval(self, step):
         idx = min(range(len(INTERVALS)), key=lambda i: abs(INTERVALS[i] - self.interval))
         idx = max(0, min(len(INTERVALS) - 1, idx + step))
         self.interval = INTERVALS[idx]
         self.say(f"Interval pembaruan: {self.interval} detik", "ok")
 
+    # [RIZQI] Mengaktifkan/mematikan pencatatan log saat berjalan
     def toggle_log(self):
         if self.logger.enabled:
             self.logger.stop()
@@ -596,6 +665,7 @@ class App:
             except OSError as e:
                 self.say(f"Gagal membuka log: {e}", "err")
 
+    # [ZULAIKA] Kotak input untuk pencarian proses
     def prompt(self, label):
         H, _ = self.scr.getmaxyx()
         self.scr.move(H - 2, 0)
@@ -612,6 +682,7 @@ class App:
         self._cursor(0)
         return raw.decode(errors="ignore").strip()
 
+    # [NAYLA] Kotak konfirmasi [y]/[n] sebelum sinyal dikirim
     def confirm(self, lines):
         H, W = self.scr.getmaxyx()
         bw = min(W - 2, max(len(l) for l in lines + ["[y] Ya    [n] Batal"]) + 6)
@@ -628,6 +699,7 @@ class App:
         return ch in (ord("y"), ord("Y"))
 
     # ---------------- penghentian proses ----------------
+    # [NAYLA] Aturan validasi: proses yang tidak boleh dihentikan (PID 1, diri sendiri, induk, kernel, zombie, milik user lain)
     def protection_reason(self, p):
         pid = p["pid"]
         if pid <= 1:
@@ -646,10 +718,12 @@ class App:
             return f"milik user '{p['user']}', butuh hak akses root (sudo)"
         return None
 
+    # [NAYLA] Alur: pilih PID -> validasi -> konfirmasi -> kirim sinyal -> tampilkan status berhasil/gagal
     def kill_selected(self, sig):
         if self.tab != 2:
             self.say("Buka tab 3 (Details), pilih PID, lalu tekan k / K.", "warn")
             return
+        # [NAYLA] PID diambil dari baris terpilih di tab Details (tabel milik [ZULAIKA])
         pid = self.sel.get(2)
         p = next((x for x in self.sampler.procs if x["pid"] == pid), None)
         if not p:
@@ -671,6 +745,7 @@ class App:
         log_event(self.args.log_dir, f"{signame} ke PID {pid} ({p['name']}): {text}")
 
     # ---------------- penggambaran ----------------
+    # [ZULAIKA] Menyaring daftar proses berdasarkan nama, PID, atau user
     def filtered(self):
         f = self.filter.lower()
         procs = self.sampler.procs
@@ -679,6 +754,7 @@ class App:
         return [p for p in procs if f in p["name"].lower() or f == str(p["pid"])
                 or f in p["user"].lower()]
 
+    # [RIZQI] Menggambar seluruh layar: bar tab, ringkasan, info aplikasi, isi tab, pesan, dan bantuan tombol
     def draw(self):
         scr = self.scr
         scr.erase()
@@ -695,9 +771,11 @@ class App:
             attr = (curses.color_pair(CP_TAB) | curses.A_BOLD) if i == self.tab else bar
             put(scr, 0, x, f" {name} ", attr)
             x += len(name) + 3
+        # [NAUFAL & RAYHAN] Ringkasan CPU, RAM, dan DISK pada bar atas
         right = f"CPU {s.cpu:.0f}% | RAM {s.mem['percent']:.0f}% | DISK {s.disk_busy:.0f}% "
         put(scr, 0, W - len(right), right, bar | curses.A_BOLD)
 
+        # [RIZQI] Baris info: waktu, interval, status log, jumlah proses, resource aplikasi sendiri
         log_txt = "ON" if self.logger.enabled else "OFF"
         info = (f" {datetime.now():%H:%M:%S} | interval {self.interval}s | log {log_txt} | "
                 f"proses {len(s.procs)} | app: CPU {s.self_cpu:.1f}% RAM {fmt_bytes(s.self_rss)} "
@@ -709,10 +787,12 @@ class App:
         top, h = 2, H - 4
         [self.view_processes, self.view_performance, self.view_details][self.tab](top, h, W)
 
+        # [NAYLA] Menampilkan pesan status berhasil/gagal (hijau, kuning, merah)
         text, kind, t = self.msg
         if text and time.monotonic() - t < 10:
             cp = {"ok": CP_DISK, "warn": CP_WARN, "err": CP_ERR}[kind]
             put(scr, H - 2, 1, text, curses.color_pair(cp) | curses.A_BOLD)
+        # [RIZQI] Teks bantuan tombol untuk tiap tab
         helps = [
             " 1/2/3 tab | Up/Down pilih | c/m/d/n urut | r balik | / cari | Esc reset | +/- interval | l log | q keluar",
             " 1/2/3 tab | +/- interval | l log on/off | q keluar",
@@ -721,6 +801,7 @@ class App:
         put(scr, H - 1, 0, helps[self.tab].ljust(W), bar)
         scr.refresh()
 
+    # [ZULAIKA] Pengurutan baris tabel proses
     def sort_rows(self, rows, key):
         if key in ("name", "user", "state", "pid"):
             rows.sort(key=lambda r: r[key].lower() if isinstance(r[key], str) else r[key],
@@ -728,6 +809,7 @@ class App:
         else:
             rows.sort(key=lambda r: r[key], reverse=not self.rev)
 
+    # [ZULAIKA] Menggambar tabel (header, total, baris terpilih, scroll); dipakai tab Processes dan Details
     def draw_table(self, y0, h, W, cols, rows, totals):
         """cols: [(judul, lebar|None, kunci_urut, rata)], rows: [{'key','cells':[(teks,attr)]}]"""
         scr = self.scr
@@ -780,6 +862,7 @@ class App:
         if not rows:
             put(scr, y0 + 3, 2, "(tidak ada proses yang cocok)", curses.A_DIM)
 
+    # [ZULAIKA] Tab 1 Processes: proses dikelompokkan per nama (jumlah, CPU, memori, I/O disk)
     def view_processes(self, y0, h, W):
         s = self.sampler
         groups = {}
@@ -805,6 +888,7 @@ class App:
         totals = ["Total", f"{s.cpu:.0f}%", f"{s.mem['percent']:.0f}%", f"{s.disk_busy:.0f}%"]
         self.draw_table(y0, h, W, cols, rows, totals)
 
+    # [ZULAIKA] Tab 3 Details: tabel per PID (nama, PID, status, user, CPU, memori, disk); PID dipilih di sini untuk [NAYLA]
     def view_details(self, y0, h, W):
         s = self.sampler
         rows = [dict(p) for p in self.filtered()]
@@ -828,6 +912,7 @@ class App:
                   f"{s.mem['percent']:.0f}%", f"{s.disk_busy:.0f}%"]
         self.draw_table(y0, h, W, cols, rows, totals)
 
+    # [NAUFAL & RAYHAN] Menggambar grafik riwayat (dipakai panel CPU, RAM, dan disk)
     def draw_graph(self, y, x, h, w, data, attr):
         vals = list(data)[-w:]
         pad = w - len(vals)
@@ -840,6 +925,7 @@ class App:
                 elif r == 0:
                     put(self.scr, y + h - 1, x + pad + i, BLOCKS[1], curses.A_DIM)
 
+    # [NAUFAL & RAYHAN] Tab 2 Performance: tiga panel grafik (CPU, Memory, Disk)
     def view_performance(self, y0, h, W):
         s = self.sampler
         ph = h // 3
@@ -851,17 +937,21 @@ class App:
         span = f"riwayat ~{gw * self.interval:.0f} dtk"
         m, d = s.mem, s.disk
         l1, l5, l15 = os.getloadavg()
+        # [NAUFAL] Ringkasan penggunaan per core
         cores = "Core: " + "  ".join(f"{i}:{u:.0f}%" for i, u in enumerate(s.cores))
         panels = [
+            # [NAUFAL] Panel CPU: persen, model, jumlah core, bar, status, load average, per core
             (f"CPU {s.cpu:.0f}%", f"{s.model[:W - 40]}  ({s.ncpu} core)", s.cpu_hist,
              curses.color_pair(CP_CPU),
              [f"{create_cpu_bar(s.cpu, 30)}  {get_cpu_status(s.cpu)}  Load {l1:.2f} {l5:.2f} {l15:.2f}", cores]),
+            # [RAYHAN] Panel RAM: total, digunakan, tersedia, cache, buffers, swap
             (f"MEMORY {m['used'] / 1073741824:.1f}/{m['total'] / 1073741824:.1f} GB ({m['percent']:.0f}%)",
              "RAM", s.mem_hist, curses.color_pair(CP_MEM) | curses.A_BOLD,
              [f"Total {fmt_bytes(m['total'])}   Digunakan {fmt_bytes(m['used'])}   "
               f"Tersedia {fmt_bytes(m['avail'])}",
               f"Cache {fmt_bytes(m['cached'])}   Buffers {fmt_bytes(m['buffers'])}   "
               f"Swap {fmt_bytes(m['swap_used'])}/{fmt_bytes(m['swap_total'])}"]),
+            # [RAYHAN] Panel Disk: aktivitas I/O, kapasitas, ruang terpakai, kecepatan baca/tulis
             (f"DISK {s.disk_busy:.0f}% aktivitas", "grafik = aktivitas I/O", s.disk_hist,
              curses.color_pair(CP_DISK),
              [f"Total {fmt_bytes(d['total'])}   Terpakai {fmt_bytes(d['used'])}   "
@@ -883,6 +973,7 @@ class App:
 # ----------------------------------------------------------------------
 # Plot dari file log
 # ----------------------------------------------------------------------
+# [JESICA] Kebutuhan output: membuat grafik PNG dari file log
 def plot_log(path):
     try:
         import matplotlib
@@ -920,12 +1011,14 @@ def plot_log(path):
 # ----------------------------------------------------------------------
 # Mode headless (untuk pengujian) dan main
 # ----------------------------------------------------------------------
+# [NAYLA] Penanganan sinyal aplikasi sendiri (SIGINT/SIGTERM/SIGHUP) agar berhenti dengan rapi
 def on_signal(signum, frame):
     global STOP, LAST_SIGNAL
     STOP = True
     LAST_SIGNAL = signal.Signals(signum).name
 
 
+# [RIZQI] Mode headless: alur pengambilan data dan log tanpa tampilan (untuk pengujian)
 def run_headless(args):
     sampler = Sampler()
     logger = Logger(args.log_dir, args.format, args.max_log_mb)
@@ -953,6 +1046,7 @@ def run_headless(args):
 # ----------------------------------------------------------------------
 # Pembangkit beban untuk pengujian (--stress)
 # ----------------------------------------------------------------------
+# [BERSAMA] Pembangkit beban CPU, RAM, dan disk untuk menguji monitoring (bukan bagian desain tertentu)
 def _burn_cpu(end):
     x = 0
     while time.time() < end:
@@ -978,6 +1072,7 @@ def _churn_disk(mb, end):
 
 
 def run_stress(args):
+    # [NAYLA] Opsi --ignore-term: proses kebal SIGTERM untuk menguji eskalasi ke SIGKILL
     if args.ignore_term:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # diwarisi proses anak
     end = time.time() + args.duration
@@ -1000,6 +1095,7 @@ def run_stress(args):
     print("Stress test selesai.")
 
 
+# [JESICA] Kebutuhan input: opsi baris perintah (interval, log, headless, plot, stress)
 def parse_args():
     ap = argparse.ArgumentParser(description="Linux Resource Monitor (CPU, RAM, Disk, Proses)")
     ap.add_argument("-i", "--interval", type=float, default=1.0, help="interval pembaruan (detik)")
@@ -1020,6 +1116,7 @@ def parse_args():
     return args
 
 
+# [RIZQI] Titik masuk: memilih mode (plot / stress / headless / interaktif) dan menyatukan seluruh modul
 def main():
     global ENC_UTF, BLOCKS, ARROW_DN, ARROW_UP
     args = parse_args()
@@ -1028,6 +1125,7 @@ def main():
     if args.stress:
         run_stress(args)
         return
+    # [JESICA] Kebutuhan perangkat: program hanya untuk Linux (membaca /proc)
     if not sys.platform.startswith("linux"):
         sys.exit("Program ini hanya untuk Linux (membaca /proc).")
 
@@ -1038,15 +1136,18 @@ def main():
         ARROW_DN, ARROW_UP = "▼", "▲"
     os.environ.setdefault("ESCDELAY", "25")
 
+    # [NAYLA] Mendaftarkan penanganan sinyal aplikasi
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
     log_event(args.log_dir, f"Aplikasi dimulai (PID {os.getpid()}, interval {args.interval}s)")
 
+    # [RIZQI] Pilih mode headless atau tampilan curses
     if args.headless:
         run_headless(args)
     else:
         curses.wrapper(lambda scr: App(scr, args).run())
 
+    # [NAYLA] Mencatat penyebab berhenti (menerima sinyal atau tombol q)
     reason = f"menerima sinyal {LAST_SIGNAL}" if LAST_SIGNAL else "pengguna keluar (q)"
     log_event(args.log_dir, f"Aplikasi berhenti dengan bersih: {reason}")
     print(f"Monitoring dihentikan ({reason}). Log kejadian: {args.log_dir}/monitor_events.log")
