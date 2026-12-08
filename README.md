@@ -25,6 +25,13 @@ Monitoring Resource System merupakan aplikasi berbasis Linux yang dirancang untu
 
 Project ini dibuat untuk memenuhi tugas Project Akhir mata kuliah Sistem Operasi pada Program Studi Teknik Informatika, Universitas Maritim Raja Ali Haji.
 
+## Tujuan
+1. Memahami cara kerja pemantauan sumber daya pada sistem operasi Linux.
+2. Menampilkan informasi penggunaan CPU, RAM, dan disk.
+3. Memantau proses yang sedang berjalan beserta PID.
+4. Menerapkan pengelolaan proses menggunakan POSIX Signal.
+5. Menyimpan hasil pemantauan ke dalam log.
+
 ### Fitur Aplikasi
 1. CPU Monitoring: Memantau penggunaan CPU.
 2. Memory Monitoring: Menampilkan penggunaan RAM.
